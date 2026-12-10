@@ -337,26 +337,30 @@ async function resolveUserPosts(page, username, limit) {
     await page.wait(4);
     const payload = await page.evaluate(`
     (async () => {
+      const username = ${JSON.stringify(username)};
       const headers = {
         'x-ig-app-id': '936619743392459',
         'x-requested-with': 'XMLHttpRequest',
       };
 
-      const pages = [];
-      let apiError = '';
-      let nextMaxId = '';
+      let feed = null;
+      let feedError = '';
+      let profileError = '';
+      let profileStatus = 0;
 
       try {
+        const pages = [];
+        let nextMaxId = '';
         while (pages.length < ${limit}) {
           const params = new URLSearchParams({ count: String(${limit}) });
           if (nextMaxId) params.set('max_id', nextMaxId);
 
-          const resp = await fetch('/api/v1/feed/user/${username}/username/?' + params.toString(), {
+          const resp = await fetch('/api/v1/feed/user/' + encodeURIComponent(username) + '/username/?' + params.toString(), {
             credentials: 'include',
             headers,
           });
           if (!resp.ok) {
-            apiError = 'HTTP ' + resp.status;
+            feedError = 'feed HTTP ' + resp.status;
             break;
           }
 
@@ -367,26 +371,127 @@ async function resolveUserPosts(page, username, limit) {
           nextMaxId = String(pageData?.next_max_id || '');
           if (!nextMaxId || items.length === 0) break;
         }
+
+        if (pages.length > 0) {
+          feed = { items: pages.slice(0, ${limit}) };
+        }
       } catch (error) {
-        apiError = error instanceof Error ? error.message : String(error);
+        feedError = error instanceof Error ? error.message : String(error);
       }
 
+      if (!feed) {
+        try {
+          const altResp = await fetch('/api/v1/users/web_profile_info/?username=' + encodeURIComponent(username), {
+            credentials: 'include',
+            headers,
+          });
+          profileStatus = altResp.status;
+          if (altResp.ok) {
+            const altData = await altResp.json();
+            const timeline = altData?.data?.user?.edge_owner_to_timeline_media?.edges;
+            if (Array.isArray(timeline) && timeline.length > 0) {
+              feed = {
+                items: timeline.map((edge) => {
+                  const node = edge?.node || {};
+                  const mediaType = node?.__typename === 'GraphVideo'
+                    ? 2
+                    : (node?.__typename === 'GraphSidecar' ? 8 : 1);
+                  return {
+                    code: node.shortcode || '',
+                    media_type: mediaType,
+                    caption: { text: node?.edge_media_to_caption?.edges?.[0]?.node?.text || '' },
+                    image_versions2: { candidates: [{ url: node.display_url || '' }] },
+                    thumbnail_url: node.thumbnail_src || node.display_url || '',
+                    comment_count: Number(node?.edge_media_to_comment?.count || 0),
+                    like_count: Number(node?.edge_liked_by?.count || node?.edge_media_preview_like?.count || 0),
+                    taken_at: Number(node?.taken_at_timestamp || 0),
+                    is_video: !!node?.is_video,
+                    video_url: '',
+                  };
+                }),
+              };
+            } else {
+              profileError = 'profile response has no timeline posts';
+            }
+          } else {
+            profileError = 'profile HTTP ' + altResp.status;
+          }
+        } catch (error) {
+          profileError = error instanceof Error ? error.message : String(error);
+        }
+      }
+
+      const seen = new Set();
+      const domPosts = [];
+      function addPost(shortcode, url) {
+        if (!shortcode || seen.has(shortcode)) return;
+        seen.add(shortcode);
+        domPosts.push({ shortcode, url: url || ('https://www.instagram.com/p/' + shortcode + '/') });
+      }
+
+      const anchors = Array.from(document.querySelectorAll('a[href*="/p/"], a[href*="/reel/"], a[href*="/tv/"]'));
+      for (const a of anchors) {
+        const raw = a.getAttribute('href') || '';
+        const match = raw.match(/(?:instagram\\.com)?\\/(p|reel|tv)\\/([A-Za-z0-9_-]+)/i);
+        if (match) addPost(match[2], 'https://www.instagram.com/' + match[1] + '/' + match[2] + '/');
+      }
+
+      const scripts = Array.from(document.querySelectorAll('script'));
+      for (const script of scripts) {
+        const text = script.textContent || '';
+        if (text.indexOf('shortcode') === -1) continue;
+        const regex = /"shortcode"\\s*:\\s*"([A-Za-z0-9_-]{6,})"/g;
+        let match;
+        while ((match = regex.exec(text)) !== null) {
+          addPost(match[1], '');
+        }
+      }
+
+      const bodyText = document.body.innerText || '';
       return {
-        feed: { items: pages.slice(0, ${limit}) },
-        apiError,
+        feed,
+        domPosts,
+        feedError,
+        profileError,
+        profileStatus,
+        privateHint: bodyText.includes('This account is private'),
+        loginHint: /log in to instagram|登录|sign in to instagram/i.test(bodyText),
+        notFoundHint: /page not found|sorry, this page isn't available|user not found/i.test(bodyText),
+        pageTitle: document.title,
+        pageUrl: location.href,
+        bodyExcerpt: bodyText.slice(0, 300),
+        scriptCount: scripts.length,
       };
     })()
   `);
-    const posts = extractPostsFromFeed(payload?.feed)
+    const apiPosts = extractPostsFromFeed(payload?.feed)
         .slice(0, limit)
         .map((post) => ({
         shortcode: post.shortcode,
         url: post.url,
     }));
-    if (posts.length === 0) {
-        throw new Error(payload?.apiError || `No Instagram posts found for ${username}`);
+    if (apiPosts.length > 0)
+        return apiPosts;
+    const domPosts = Array.isArray(payload?.domPosts) ? payload.domPosts : [];
+    if (domPosts.length > 0)
+        return domPosts.slice(0, limit);
+    const diagnostics = [
+        `feed: ${payload?.feedError || 'no posts'}`,
+        `profile: ${payload?.profileError || 'no timeline'}`,
+        `dom posts: ${domPosts.length}`,
+        `page: ${payload?.pageUrl || 'unknown'} (${payload?.pageTitle || 'no title'})`,
+        `body: ${String(payload?.bodyExcerpt || '').replace(/\s+/g, ' ').slice(0, 200) || 'empty'}`,
+    ].join(' | ');
+    if (payload?.privateHint) {
+        throw new Error(`Instagram account is private. Log in with a permitted account and retry. [${diagnostics}]`);
     }
-    return posts;
+    if (payload?.loginHint) {
+        throw new Error(`Instagram requires login. Log in with the browser profile and retry. [${diagnostics}]`);
+    }
+    if (payload?.notFoundHint || payload?.profileStatus === 404) {
+        throw new Error(`Instagram user "${username}" was not found or is unavailable. [${diagnostics}]`);
+    }
+    throw new Error(`No Instagram posts found for ${username}. [${diagnostics}]`);
 }
 function writeCaption(outputDir, original, translated) {
     fs.writeFileSync(path.join(outputDir, 'caption.txt'), joinBilingualParagraphs(original, translated), 'utf-8');
