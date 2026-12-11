@@ -335,6 +335,32 @@ async function resolveSinglePost(page, targetUrl, shortcode) {
 async function resolveUserPosts(page, username, limit) {
     await page.goto(`https://www.instagram.com/${username}/`);
     await page.wait(4);
+    const countPostsJs = `
+    (function () {
+      window.scrollTo(0, document.body.scrollHeight);
+      return document.querySelectorAll('a[href*="/p/"], a[href*="/reel/"], a[href*="/tv/"]').length;
+    })()
+  `;
+    const maxScrolls = Math.max(10, Math.ceil(limit / 6) * 2 + 4);
+    let lastCount = -1;
+    let stagnantRounds = 0;
+    for (let index = 0; index < maxScrolls && stagnantRounds < 3; index += 1) {
+        let currentCount = 0;
+        try {
+            currentCount = Number(await page.evaluate(countPostsJs)) || 0;
+        }
+        catch {
+            break;
+        }
+        if (currentCount >= limit)
+            break;
+        if (currentCount === lastCount)
+            stagnantRounds += 1;
+        else
+            stagnantRounds = 0;
+        lastCount = currentCount;
+        await page.wait(1.5);
+    }
     const payload = await page.evaluate(`
     (async () => {
       const username = ${JSON.stringify(username)};
@@ -388,8 +414,35 @@ async function resolveUserPosts(page, username, limit) {
           profileStatus = altResp.status;
           if (altResp.ok) {
             const altData = await altResp.json();
+            const userId = String(altData?.data?.user?.id || '');
             const timeline = altData?.data?.user?.edge_owner_to_timeline_media?.edges;
-            if (Array.isArray(timeline) && timeline.length > 0) {
+
+            if (userId) {
+              const paged = [];
+              let nextMaxId = '';
+              while (paged.length < ${limit}) {
+                const params = new URLSearchParams({ count: String(Math.min(${limit}, 50)) });
+                if (nextMaxId) params.set('max_id', nextMaxId);
+                const feedResp = await fetch('/api/v1/feed/user/' + encodeURIComponent(userId) + '/?' + params.toString(), {
+                  credentials: 'include',
+                  headers,
+                });
+                if (!feedResp.ok) {
+                  feedError = 'user feed HTTP ' + feedResp.status;
+                  break;
+                }
+                const feedData = await feedResp.json();
+                const items = Array.isArray(feedData?.items) ? feedData.items : [];
+                paged.push.apply(paged, items);
+                nextMaxId = String(feedData?.next_max_id || '');
+                if (!nextMaxId || items.length === 0) break;
+              }
+              if (paged.length > 0) {
+                feed = { items: paged.slice(0, ${limit}) };
+              }
+            }
+
+            if (!feed && Array.isArray(timeline) && timeline.length > 0) {
               feed = {
                 items: timeline.map((edge) => {
                   const node = edge?.node || {};
@@ -410,7 +463,9 @@ async function resolveUserPosts(page, username, limit) {
                   };
                 }),
               };
-            } else {
+            }
+
+            if (!feed && !feedError) {
               profileError = 'profile response has no timeline posts';
             }
           } else {
@@ -470,11 +525,18 @@ async function resolveUserPosts(page, username, limit) {
         shortcode: post.shortcode,
         url: post.url,
     }));
-    if (apiPosts.length > 0)
-        return apiPosts;
     const domPosts = Array.isArray(payload?.domPosts) ? payload.domPosts : [];
-    if (domPosts.length > 0)
-        return domPosts.slice(0, limit);
+    const seenShortcodes = new Set(apiPosts.map((post) => post.shortcode));
+    for (const post of domPosts) {
+        if (apiPosts.length >= limit)
+            break;
+        if (!post?.shortcode || seenShortcodes.has(post.shortcode))
+            continue;
+        seenShortcodes.add(post.shortcode);
+        apiPosts.push(post);
+    }
+    if (apiPosts.length > 0)
+        return apiPosts.slice(0, limit);
     const diagnostics = [
         `feed: ${payload?.feedError || 'no posts'}`,
         `profile: ${payload?.profileError || 'no timeline'}`,
