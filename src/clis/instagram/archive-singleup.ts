@@ -393,7 +393,58 @@ async function resolveUserPosts(page: any, username: string, limit: number): Pro
   await page.goto(`https://www.instagram.com/${username}/`);
   await page.wait(4);
 
-  const countPostsJs = `
+  // Install a response interceptor on the live page so every Instagram pagination
+  // response (GraphQL / REST) is captured after scrolling triggers lazy loading.
+  const installInterceptorJs = `
+    (function () {
+      if (window.__opencliIgInterceptorReady) return true;
+      window.__opencliIgInterceptorReady = true;
+      window.__opencliIgCaptured = window.__opencliIgCaptured || [];
+
+      function keep(text) {
+        try {
+          if (text && typeof text === 'string' && text.indexOf('shortcode') !== -1
+              && window.__opencliIgCaptured.length < 300) {
+            window.__opencliIgCaptured.push(text);
+          }
+        } catch (e) {}
+      }
+
+      var origFetch = window.fetch;
+      window.fetch = function () {
+        var args = arguments;
+        return origFetch.apply(this, args).then(function (resp) {
+          try {
+            if (resp && resp.clone) resp.clone().text().then(keep).catch(function () {});
+          } catch (e) {}
+          return resp;
+        });
+      };
+
+      var OrigXHR = window.XMLHttpRequest;
+      var origOpen = OrigXHR.prototype.open;
+      var origSend = OrigXHR.prototype.send;
+      OrigXHR.prototype.open = function (method, url) {
+        this.__opencliIgUrl = String(url);
+        return origOpen.apply(this, arguments);
+      };
+      OrigXHR.prototype.send = function () {
+        var self = this;
+        this.addEventListener('load', function () {
+          try { keep(self.responseText); } catch (e) {}
+        });
+        return origSend.apply(this, arguments);
+      };
+      return true;
+    })()
+  `;
+  try {
+    await page.evaluate(installInterceptorJs);
+  } catch {
+    // interceptor is best-effort; DOM/GraphQL fallbacks still apply
+  }
+
+  const scrollAndCountJs = `
     (function () {
       window.scrollTo(0, document.body.scrollHeight);
       const nodes = Array.from(document.querySelectorAll('*'));
@@ -404,16 +455,31 @@ async function resolveUserPosts(page: any, username: string, limit: number): Pro
       }
       const links = document.querySelectorAll('a[href*="/p/"], a[href*="/reel/"], a[href*="/tv/"]');
       if (links.length > 0) links[links.length - 1].scrollIntoView({ block: 'end' });
-      return links.length;
+
+      const seen = {};
+      function addFromText(text) {
+        if (!text || typeof text !== 'string') return;
+        const re = /"shortcode"\\s*:\\s*"([A-Za-z0-9_-]{5,})"/g;
+        let match;
+        while ((match = re.exec(text)) !== null) seen[match[1]] = true;
+      }
+      const captured = window.__opencliIgCaptured || [];
+      for (let i = 0; i < captured.length; i++) addFromText(captured[i]);
+      for (let i = 0; i < links.length; i++) {
+        const parts = (links[i].getAttribute('href') || '').split('/').filter(Boolean);
+        const idx = parts.findIndex(function (p) { return p === 'p' || p === 'reel' || p === 'tv'; });
+        if (idx >= 0 && parts[idx + 1]) seen[parts[idx + 1]] = true;
+      }
+      return Object.keys(seen).length;
     })()
   `;
-  const maxScrolls = Math.max(10, Math.ceil(limit / 6) + 4);
+  const maxScrolls = Math.max(16, Math.ceil(limit / 6) * 3);
   let lastCount = -1;
   let stagnantRounds = 0;
-  for (let index = 0; index < maxScrolls && stagnantRounds < 3; index += 1) {
+  for (let index = 0; index < maxScrolls && stagnantRounds < 5; index += 1) {
     let currentCount = 0;
     try {
-      currentCount = Number(await page.evaluate(countPostsJs)) || 0;
+      currentCount = Number(await page.evaluate(scrollAndCountJs)) || 0;
     } catch {
       break;
     }
@@ -421,7 +487,7 @@ async function resolveUserPosts(page: any, username: string, limit: number): Pro
     if (currentCount === lastCount) stagnantRounds += 1;
     else stagnantRounds = 0;
     lastCount = currentCount;
-    await page.wait(1.5);
+    await page.wait(2);
   }
 
   const payload = await page.evaluate(`
@@ -546,6 +612,36 @@ async function resolveUserPosts(page: any, username: string, limit: number): Pro
         domPosts.push({ shortcode, url: url || ('https://www.instagram.com/p/' + shortcode + '/') });
       }
 
+      // Recursively collect shortcodes from every captured Instagram response.
+      // This is the strongest source: it includes all pages scrolled into view.
+      function collectShortcodes(value) {
+        if (!value || typeof value !== 'object') return;
+        if (Array.isArray(value)) {
+          for (let i = 0; i < value.length; i++) collectShortcodes(value[i]);
+          return;
+        }
+        for (const key of Object.keys(value)) {
+          const val = value[key];
+          if ((key === 'shortcode' || key === 'code') && typeof val === 'string' && /^[A-Za-z0-9_-]{5,}$/.test(val)) {
+            addPost(val, '');
+          } else if (val && typeof val === 'object') {
+            collectShortcodes(val);
+          }
+        }
+      }
+      const captured = window.__opencliIgCaptured || [];
+      for (let i = 0; i < captured.length; i++) {
+        const raw = captured[i];
+        if (typeof raw === 'string') {
+          const re = /"shortcode"\\s*:\\s*"([A-Za-z0-9_-]{5,})"/g;
+          let match;
+          while ((match = re.exec(raw)) !== null) addPost(match[1], '');
+        } else {
+          collectShortcodes(raw);
+        }
+      }
+      const capturedCount = captured.length;
+
       const anchors = Array.from(document.querySelectorAll('a[href*="/p/"], a[href*="/reel/"], a[href*="/tv/"]'));
       for (const a of anchors) {
         const raw = a.getAttribute('href') || '';
@@ -578,6 +674,7 @@ async function resolveUserPosts(page: any, username: string, limit: number): Pro
         pageUrl: location.href,
         bodyExcerpt: bodyText.slice(0, 300),
         scriptCount: scripts.length,
+        capturedCount,
       };
     })()
   `);
@@ -604,6 +701,7 @@ async function resolveUserPosts(page: any, username: string, limit: number): Pro
     `feed: ${(payload as any)?.feedError || 'no posts'}`,
     `profile: ${(payload as any)?.profileError || 'no timeline'}`,
     `dom posts: ${domPosts.length}`,
+    `captured responses: ${(payload as any)?.capturedCount ?? 'n/a'}`,
     `page: ${(payload as any)?.pageUrl || 'unknown'} (${(payload as any)?.pageTitle || 'no title'})`,
     `body: ${String((payload as any)?.bodyExcerpt || '').replace(/\s+/g, ' ').slice(0, 200) || 'empty'}`,
   ].join(' | ');
