@@ -396,10 +396,18 @@ async function resolveUserPosts(page: any, username: string, limit: number): Pro
   const countPostsJs = `
     (function () {
       window.scrollTo(0, document.body.scrollHeight);
-      return document.querySelectorAll('a[href*="/p/"], a[href*="/reel/"], a[href*="/tv/"]').length;
+      const nodes = Array.from(document.querySelectorAll('*'));
+      for (const el of nodes) {
+        if (el.scrollHeight > el.clientHeight + 100 && el.clientHeight > 200) {
+          el.scrollTop = el.scrollHeight;
+        }
+      }
+      const links = document.querySelectorAll('a[href*="/p/"], a[href*="/reel/"], a[href*="/tv/"]');
+      if (links.length > 0) links[links.length - 1].scrollIntoView({ block: 'end' });
+      return links.length;
     })()
   `;
-  const maxScrolls = Math.max(10, Math.ceil(limit / 6) * 2 + 4);
+  const maxScrolls = Math.max(10, Math.ceil(limit / 6) + 4);
   let lastCount = -1;
   let stagnantRounds = 0;
   for (let index = 0; index < maxScrolls && stagnantRounds < 3; index += 1) {
@@ -429,106 +437,105 @@ async function resolveUserPosts(page: any, username: string, limit: number): Pro
       let profileError = '';
       let profileStatus = 0;
 
-      try {
-        const pages = [];
-        let nextMaxId = '';
-        while (pages.length < ${limit}) {
-          const params = new URLSearchParams({ count: String(${limit}) });
-          if (nextMaxId) params.set('max_id', nextMaxId);
-
-          const resp = await fetch('/api/v1/feed/user/' + encodeURIComponent(username) + '/username/?' + params.toString(), {
-            credentials: 'include',
-            headers,
-          });
-          if (!resp.ok) {
-            feedError = 'feed HTTP ' + resp.status;
-            break;
-          }
-
-          const pageData = await resp.json();
-          const items = Array.isArray(pageData?.items) ? pageData.items : [];
-          pages.push.apply(pages, items);
-
-          nextMaxId = String(pageData?.next_max_id || '');
-          if (!nextMaxId || items.length === 0) break;
-        }
-
-        if (pages.length > 0) {
-          feed = { items: pages.slice(0, ${limit}) };
-        }
-      } catch (error) {
-        feedError = error instanceof Error ? error.message : String(error);
+      function edgeToItem(edge) {
+        const node = edge?.node || {};
+        const mediaType = node?.__typename === 'GraphVideo'
+          ? 2
+          : (node?.__typename === 'GraphSidecar' ? 8 : 1);
+        const videoUrl = String(node?.video_url || '');
+        return {
+          code: String(node.shortcode || ''),
+          media_type: mediaType,
+          caption: { text: String(node?.edge_media_to_caption?.edges?.[0]?.node?.text || '') },
+          image_versions2: { candidates: [{ url: String(node.display_url || '') }] },
+          thumbnail_url: String(node.thumbnail_src || node.display_url || ''),
+          comment_count: Number(node?.edge_media_to_comment?.count || 0),
+          like_count: Number(node?.edge_liked_by?.count || node?.edge_media_preview_like?.count || 0),
+          taken_at: Number(node?.taken_at_timestamp || 0),
+          is_video: !!node?.is_video,
+          video_url: videoUrl,
+          video_versions: videoUrl ? [{ url: videoUrl }] : [],
+        };
       }
 
-      if (!feed) {
-        try {
-          const altResp = await fetch('/api/v1/users/web_profile_info/?username=' + encodeURIComponent(username), {
-            credentials: 'include',
-            headers,
-          });
-          profileStatus = altResp.status;
-          if (altResp.ok) {
-            const altData = await altResp.json();
-            const userId = String(altData?.data?.user?.id || '');
-            const timeline = altData?.data?.user?.edge_owner_to_timeline_media?.edges;
+      // GraphQL document IDs for the profile timeline connection. Instagram rotates
+      // these; try each until one returns data, then follow end_cursor for paging.
+      const graphqlDocIds = [
+        'e7e2f4da4b02303f9dad80768439efb4',
+        '19ce99d83a4b6b3c5b7a4e1a7ad0d2ef',
+        '884f6b7f2e0ff1a4b6a9d3c7b7c21a5f',
+      ];
 
-            if (userId) {
-              const paged = [];
-              let nextMaxId = '';
-              while (paged.length < ${limit}) {
-                const params = new URLSearchParams({ count: String(Math.min(${limit}, 50)) });
-                if (nextMaxId) params.set('max_id', nextMaxId);
-                const feedResp = await fetch('/api/v1/feed/user/' + encodeURIComponent(userId) + '/?' + params.toString(), {
-                  credentials: 'include',
-                  headers,
-                });
-                if (!feedResp.ok) {
-                  feedError = 'user feed HTTP ' + feedResp.status;
-                  break;
-                }
-                const feedData = await feedResp.json();
-                const items = Array.isArray(feedData?.items) ? feedData.items : [];
-                paged.push.apply(paged, items);
-                nextMaxId = String(feedData?.next_max_id || '');
-                if (!nextMaxId || items.length === 0) break;
-              }
-              if (paged.length > 0) {
-                feed = { items: paged.slice(0, ${limit}) };
-              }
-            }
+      try {
+        const altResp = await fetch('/api/v1/users/web_profile_info/?username=' + encodeURIComponent(username), {
+          credentials: 'include',
+          headers,
+        });
+        profileStatus = altResp.status;
+        if (altResp.ok) {
+          const altData = await altResp.json();
+          const userId = String(altData?.data?.user?.id || '');
+          const timelineInfo = altData?.data?.user?.edge_owner_to_timeline_media;
+          const allEdges = Array.isArray(timelineInfo?.edges) ? timelineInfo.edges.slice() : [];
 
-            if (!feed && Array.isArray(timeline) && timeline.length > 0) {
-              feed = {
-                items: timeline.map((edge) => {
-                  const node = edge?.node || {};
-                  const mediaType = node?.__typename === 'GraphVideo'
-                    ? 2
-                    : (node?.__typename === 'GraphSidecar' ? 8 : 1);
-                  return {
-                    code: node.shortcode || '',
-                    media_type: mediaType,
-                    caption: { text: node?.edge_media_to_caption?.edges?.[0]?.node?.text || '' },
-                    image_versions2: { candidates: [{ url: node.display_url || '' }] },
-                    thumbnail_url: node.thumbnail_src || node.display_url || '',
-                    comment_count: Number(node?.edge_media_to_comment?.count || 0),
-                    like_count: Number(node?.edge_liked_by?.count || node?.edge_media_preview_like?.count || 0),
-                    taken_at: Number(node?.taken_at_timestamp || 0),
-                    is_video: !!node?.is_video,
-                    video_url: '',
+          if (userId) {
+            let endCursor = String(timelineInfo?.page_info?.end_cursor || '');
+            let hasNext = Boolean(timelineInfo?.page_info?.has_next_page);
+            let pagesFetched = 0;
+
+            while (allEdges.length < ${limit} && hasNext && endCursor && pagesFetched < 30) {
+              let pagedNodes = null;
+              for (const docId of graphqlDocIds) {
+                try {
+                  const variables = {
+                    id: userId,
+                    first: Math.min(50, ${limit} - allEdges.length + 12),
+                    after: endCursor,
                   };
-                }),
-              };
-            }
+                  const gqlUrl = '/graphql/query/?query_hash=' + docId + '&variables=' + encodeURIComponent(JSON.stringify(variables));
+                  const gqlResp = await fetch(gqlUrl, { credentials: 'include', headers });
+                  if (!gqlResp.ok) continue;
+                  const gqlData = await gqlResp.json();
+                  const conn = gqlData?.data?.user?.edge_owner_to_timeline_media;
+                  if (conn && Array.isArray(conn.edges) && conn.edges.length > 0) {
+                    pagedNodes = conn;
+                    break;
+                  }
+                } catch (error) {
+                  // try next document id
+                }
+              }
 
-            if (!feed && !feedError) {
-              profileError = 'profile response has no timeline posts';
+              if (!pagedNodes) {
+                feedError = 'graphql pagination returned no edges';
+                break;
+              }
+
+              for (const edge of pagedNodes.edges) allEdges.push(edge);
+              endCursor = String(pagedNodes?.page_info?.end_cursor || '');
+              hasNext = Boolean(pagedNodes?.page_info?.has_next_page);
+              pagesFetched += 1;
             }
-          } else {
-            profileError = 'profile HTTP ' + altResp.status;
           }
-        } catch (error) {
-          profileError = error instanceof Error ? error.message : String(error);
+
+          if (allEdges.length > 0) {
+            const items = [];
+            const seenEdge = new Set();
+            for (const edge of allEdges) {
+              const code = String(edge?.node?.shortcode || '');
+              if (!code || seenEdge.has(code)) continue;
+              seenEdge.add(code);
+              items.push(edgeToItem(edge));
+            }
+            feed = { items: items.slice(0, ${limit}) };
+          } else {
+            profileError = 'profile response has no timeline posts';
+          }
+        } else {
+          profileError = 'profile HTTP ' + altResp.status;
         }
+      } catch (error) {
+        profileError = error instanceof Error ? error.message : String(error);
       }
 
       const seen = new Set();
